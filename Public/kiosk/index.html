@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ADD kiosk</title>
+<link rel="icon" href="data:,">
+<style>
+  @font-face { font-family: Jost; src: url(/kiosk/jost_semibold.ttf); }
+  :root { --ink: #12302d; --muted: #52706c; --teal: #1c6b63; --mint: #d5efeb; --coral: #ff9c9f; --line: #c4dbd8; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; min-height: 100vh; display: grid; grid-template-rows: auto 1fr; background: var(--teal);
+         color: var(--ink); font: 20px/1.45 system-ui, sans-serif; }
+  header { padding: 24px 32px; color: #fff; font: 28px Jost, sans-serif; }
+  main { background: #fff; border-radius: 36px 36px 0 0; padding: 48px 24px; display: grid; justify-items: center; align-content: start; }
+  section { width: 100%; max-width: 620px; }
+  h1 { font: 44px/1.15 Jost, sans-serif; margin: 0 0 12px; text-wrap: balance; }
+  p { margin: 0 0 24px; color: var(--muted); }
+  label { display: block; margin-bottom: 8px; font-weight: 600; }
+  input { width: 100%; padding: 18px 20px; border: 2px solid var(--line); border-radius: 16px; font: 32px Jost, monospace;
+          letter-spacing: .12em; text-transform: uppercase; color: var(--ink); }
+  input:focus-visible, button:focus-visible { outline: 4px solid var(--coral); outline-offset: 2px; }
+  button { width: 100%; min-height: 72px; margin-top: 16px; border: 2px solid var(--teal); border-radius: 16px; background: var(--teal);
+           color: #fff; font: 26px Jost, sans-serif; cursor: pointer; }
+  button.plain { background: #fff; color: var(--teal); }
+  button:disabled { opacity: .55; cursor: wait; }
+  .error { margin: 16px 0 0; padding: 16px 20px; border-radius: 16px; background: #ffe3e3; color: #8c1d22; }
+  video { width: 100%; border-radius: 16px; background: #000; aspect-ratio: 4 / 3; object-fit: cover; }
+  ul { list-style: none; margin: 0 0 16px; padding: 0; }
+  li { display: flex; justify-content: space-between; gap: 16px; align-items: center; padding: 18px 0; border-bottom: 2px solid var(--mint); }
+  li strong { display: block; font: 26px/1.2 Jost, sans-serif; }
+  li small { color: var(--muted); }
+  li b { font: 30px Jost, sans-serif; white-space: nowrap; }
+</style>
+</head>
+<body>
+<header>ADD kiosk</header>
+<main>
+  <section id="setup" hidden>
+    <h1>Set up this kiosk</h1>
+    <p>Enter the kiosk key shown in the window where the ADD server is running. You only do this once.</p>
+    <form id="setup-form">
+      <label for="key">Kiosk key</label>
+      <input id="key" autocomplete="off" required>
+      <button>Save key</button>
+    </form>
+  </section>
+
+  <section id="start" hidden>
+    <h1>Collect your medicines</h1>
+    <p>Open your order in the ADD app, then scan its QR code or type the pickup code.</p>
+    <video id="video" muted playsinline hidden></video>
+    <button id="scan" type="button">Scan QR code</button>
+    <form id="code-form" style="margin-top:32px">
+      <label for="code">Pickup code</label>
+      <input id="code" autocomplete="off" maxlength="12" placeholder="ABCD-2345" required>
+      <button class="plain">Find my order</button>
+    </form>
+  </section>
+
+  <section id="order" hidden>
+    <h1 id="greeting"></h1>
+    <p>Check that these are your medicines.</p>
+    <ul id="items"></ul>
+    <button id="dispense" type="button">Dispense medicines</button>
+    <button id="back" type="button" class="plain">This isn't my order</button>
+  </section>
+
+  <section id="done" hidden>
+    <h1>Please take your medicines</h1>
+    <p>Your order is complete. Check the tray before you leave.</p>
+    <button id="finish" type="button">Done</button>
+  </section>
+
+  <section><div class="error" id="error" role="alert" hidden></div></section>
+</main>
+<script src="/kiosk/jsQR.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+let code = "", stream = null, resetTimer = 0;
+
+function show(name) {
+  stopCamera();
+  clearTimeout(resetTimer);
+  for (const id of ["setup", "start", "order", "done"]) $(id).hidden = id !== name;
+  $("error").hidden = true;
+  if (name === "start") { $("code").value = ""; $("code").focus(); }
+  // Nobody should walk up and find a stranger's order on the screen.
+  if (name === "order") resetTimer = setTimeout(() => show("start"), 60000);
+  if (name === "done") resetTimer = setTimeout(() => show("start"), 15000);
+}
+
+function fail(message) { $("error").textContent = message; $("error").hidden = false; }
+
+async function ask(action) {
+  let response;
+  try {
+    response = await fetch("/api/kiosk/" + action, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Kiosk-Key": localStorage.kioskKey },
+      body: JSON.stringify({ code }),
+    });
+  } catch { throw new Error("The kiosk cannot reach the server. Please ask for help."); }
+  const body = await response.json().catch(() => ({}));
+  if (response.status === 401) { localStorage.removeItem("kioskKey"); show("setup"); }
+  if (!response.ok) throw new Error(body.error || "Something went wrong. Please try again.");
+  return body;
+}
+
+async function lookup(text) {
+  code = text.trim();
+  if (!code) return;
+  try {
+    const order = await ask("lookup");
+    $("greeting").textContent = `Hello, ${order.firstName}`;
+    $("items").replaceChildren(...order.items.map(item => {
+      const row = document.createElement("li"), what = document.createElement("div");
+      const name = document.createElement("strong"), pack = document.createElement("small"), packs = document.createElement("b");
+      name.textContent = item.name; pack.textContent = item.packLabel; packs.textContent = "× " + item.packs;
+      what.append(name, pack); row.append(what, packs);
+      return row;
+    }));
+    show("order");
+  } catch (error) { fail(error.message); }
+}
+
+function stopCamera() {
+  stream?.getTracks().forEach(track => track.stop());
+  stream = null;
+  $("video").hidden = true;
+  $("scan").textContent = "Scan QR code";
+}
+
+async function startCamera() {
+  $("error").hidden = true;
+  try {
+    // Browsers only allow the camera on https pages and on localhost.
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+  } catch { return fail("The camera is not available. Type the pickup code instead."); }
+  const mine = stream, video = $("video"), canvas = document.createElement("canvas");
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  video.srcObject = stream;
+  video.hidden = false;
+  $("scan").textContent = "Stop camera";
+  await video.play();
+  (function look() {
+    if (stream !== mine) return;
+    if (video.videoWidth) {
+      canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+      context.drawImage(video, 0, 0);
+      const found = jsQR(context.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height);
+      if (found?.data) { stopCamera(); return lookup(found.data); }
+    }
+    setTimeout(look, 100);
+  })();
+}
+
+$("setup-form").onsubmit = event => {
+  event.preventDefault();
+  localStorage.kioskKey = $("key").value.trim().toUpperCase();
+  show("start");
+};
+$("scan").onclick = () => stream ? stopCamera() : startCamera();
+$("code-form").onsubmit = event => { event.preventDefault(); lookup($("code").value); };
+$("back").onclick = $("finish").onclick = () => show("start");
+$("dispense").onclick = async () => {
+  $("dispense").disabled = true;
+  try { await ask("dispense"); show("done"); } catch (error) { fail(error.message); }
+  $("dispense").disabled = false;
+};
+show(localStorage.kioskKey ? "start" : "setup");
+</script>
+</body>
+</html>
